@@ -1,4 +1,4 @@
-"""FusionSolar charge-record client: month cache, nicknames, per-session overrides, exports."""
+"""FusionSolar charge-record client: permanent session store, CREG cost, nicknames, exports."""
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +8,7 @@ import io
 import logging
 import threading
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 import requests
@@ -19,7 +20,7 @@ from fusion_solar_py.exceptions import (
 
 DOMAIN = "fusionsolar_charging"
 PATH = "/rest/neteco/web/homemgr/v2/charger/list-charge-record"
-TTL = 300  # seconds before the running month is fetched again
+INTERVALS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1)}
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -64,19 +65,40 @@ def _months(s: date, e: date) -> list[str]:
     return out
 
 
+def _rate(state) -> float | None:
+    """Tariff in EUR/kWh from a state object (cents/kWh units are converted)."""
+    if state is None or state.state in ("unknown", "unavailable", "", None):
+        return None
+    try:
+        v = float(str(state.state).replace(",", "."))
+    except ValueError:
+        return None
+    unit = str(state.attributes.get("unit_of_measurement") or "").lower()
+    if unit.startswith("c") or "cent" in unit:
+        v /= 100
+    return v
+
+
 class Api:
     def __init__(self, hass, entry, store):
         d = entry.data
         self.hass, self.entry, self.store = hass, entry, store
         self.username, self.password = d["username"], d["password"]
         self.sub, self.dn_id = d["subdomain"], int(d["dn_id"])
+        self.tariff_entity = (entry.options["tariff_entity"]
+                              if "tariff_entity" in entry.options
+                              else d.get("tariff_entity")) or None
+        self.auto = entry.options.get("auto_refresh", "daily")
         self.tz_name = hass.config.time_zone
         self.tz = ZoneInfo(self.tz_name)
         self.client = None
         self.lock = threading.Lock()
         self.alock = asyncio.Lock()
+        # months: "YYYY-MM" -> {fetched, complete, sessions[]}  (permanent, merge-only)
         # names: account ID -> nickname; overrides: session ID -> nickname
-        self.data = {"months": {}, "names": {}, "overrides": {}}
+        # tariffs: "YYYY-MM" -> EUR/kWh snapshot; meta: misc (last_auto)
+        self.data = {"months": {}, "names": {}, "overrides": {},
+                     "tariffs": {}, "meta": {}}
         self.blocked = None  # (LoginError, until or None)
 
     async def async_load(self):
@@ -133,8 +155,52 @@ class Api:
                 "start": s.strftime("%H:%M"), "end": e.strftime("%H:%M"),
                 "endDay": e.strftime("%Y-%m-%d"),
                 "user": r.get("accountId") or "unknown",
-                "kwh": round(float(r.get("totalPower") or 0), 3),
+                "kwh": float(r.get("totalPower") or 0),  # exact, never rounded
                 "minutes": r.get("totalTime")}
+
+    # ---- tariff (CREG) ----
+    def _read_tariff(self) -> float | None:
+        if not self.tariff_entity:
+            return None
+        return _rate(self.hass.states.get(self.tariff_entity))
+
+    async def _history_tariff(self, month: str) -> float | None:
+        """Best effort: tariff of a past month from the recorder history."""
+        if not self.tariff_entity or "recorder" not in self.hass.config.components:
+            return None
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.history import (
+                state_changes_during_period,
+            )
+            y, mo = map(int, month.split("-"))
+            s = datetime(y, mo, 1, tzinfo=self.tz)
+            e = datetime(y, mo, 15, 23, 59, tzinfo=self.tz)
+            res = await get_instance(self.hass).async_add_executor_job(
+                partial(state_changes_during_period, self.hass, s, e,
+                        self.tariff_entity, include_start_time_state=True))
+            for st in reversed(res.get(self.tariff_entity, [])):
+                v = _rate(st)
+                if v is not None:
+                    return v
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Tariff history lookup failed", exc_info=True)
+        return None
+
+    async def _update_tariffs(self, months: list[str]):
+        """Running month follows the live entity; past months are frozen."""
+        t, cur = self.data["tariffs"], datetime.now(self.tz).strftime("%Y-%m")
+        changed = False
+        live = self._read_tariff()
+        if live is not None and t.get(cur) != live:
+            t[cur], changed = live, True
+        for m in months:
+            if m < cur and m not in t:
+                v = await self._history_tariff(m)
+                if v is not None:
+                    t[m], changed = v, True
+        if changed:
+            await self.store.async_save(self.data)
 
     # ---- async part ----
     async def _refresh_months(self, need: list[str], now: datetime):
@@ -160,11 +226,37 @@ class Api:
                 by[s["day"][:7]].append(s)
         today = now.date()
         for m in need:
-            by[m].sort(key=lambda x: (x["day"], x["start"]))
+            # MERGE: stored sessions are never removed, only added or updated.
+            merged = {s["id"]: s
+                      for s in self.data["months"].get(m, {}).get("sessions", [])}
+            for s in by[m]:
+                merged[s["id"]] = s
             self.data["months"][m] = {
                 "fetched": now.isoformat(), "complete": today > _month_end(m),
-                "sessions": by[m]}
+                "sessions": sorted(merged.values(),
+                                   key=lambda x: (x["day"], x["start"]))}
         await self.store.async_save(self.data)
+
+    async def async_auto_refresh(self):
+        """Scheduled refresh of the previous and the running month."""
+        async with self.alock:
+            now = datetime.now(self.tz)
+            prev = now.date().replace(day=1) - timedelta(days=1)
+            need = [prev.strftime("%Y-%m"), now.strftime("%Y-%m")]
+            await self._update_tariffs(need)
+            try:
+                await self._refresh_months(need, now)
+                _LOGGER.debug("Automatic refresh done")
+            except LoginError as le:
+                _LOGGER.warning("Automatic refresh failed: %s", le.message)
+            self.data["meta"]["last_auto"] = now.isoformat()
+            await self.store.async_save(self.data)
+
+    def auto_due(self, every: timedelta) -> bool:
+        last = self.data["meta"].get("last_auto")
+        if not last:
+            return True
+        return datetime.now(self.tz) - datetime.fromisoformat(last) >= every
 
     async def async_sessions(self, start: str, end: str, refresh=False):
         s, e = date.fromisoformat(start), date.fromisoformat(end)
@@ -173,15 +265,9 @@ class Api:
         warning = None
         async with self.alock:
             now = datetime.now(self.tz)
-            need = []
-            for m in months:
-                c = self.data["months"].get(m)
-                if c is None or refresh:
-                    need.append(m)
-                elif not c["complete"] and (
-                        now - datetime.fromisoformat(c["fetched"])
-                ).total_seconds() > TTL:
-                    need.append(m)
+            # Saved data is used until a refresh is forced (or auto refresh runs).
+            need = [m for m in months
+                    if refresh or m not in self.data["months"]]
             if need:
                 try:
                     await self._refresh_months(need, now)
@@ -189,8 +275,10 @@ class Api:
                 except LoginError as le:
                     if any(m not in self.data["months"] for m in months):
                         raise
-                    warning = le.message  # serve saved data instead
+                    warning = le.message  # keep and serve everything saved
+            await self._update_tariffs(months)
         names, ov = self.data["names"], self.data["overrides"]
+        rates = self.data["tariffs"]
         disp: dict[str, str] = {}  # same nickname (any case) -> one spelling
 
         def label(x) -> str:
@@ -201,19 +289,24 @@ class Api:
         out = []
         for m in months:
             c = self.data["months"].get(m) or {}
+            rate = rates.get(m)
             for x in c.get("sessions", []):
                 if start <= x["day"] <= end:
                     out.append(dict(
                         x, name=label(x), renamed=x["id"] in ov,
+                        rate=rate,
+                        cost=None if rate is None else x["kwh"] * rate,
                         source="live" if m in fresh else "cache",
-                        fetched=c.get("fetched"),
-                        final=bool(c.get("complete"))))
+                        fetched=c.get("fetched")))
         out.sort(key=lambda x: (x["day"], x["start"]))
         fetched = [self.data["months"][m]["fetched"] for m in months
                    if m in self.data["months"]]
         return {"sessions": out, "names": dict(names),
                 "updated": max(fetched) if fetched else None,
-                "source": "live" if fresh else "cache", "ttl": TTL,
+                "source": "live" if fresh else "cache",
+                "tariffs": {m: rates.get(m) for m in months},
+                "tariff_entity": self.tariff_entity,
+                "auto": self.auto, "last_auto": self.data["meta"].get("last_auto"),
                 "warning": warning}
 
     # ---- nicknames ----
@@ -256,37 +349,53 @@ def filter_rows(rows, users):
     return [r for r in rows if r["name"].casefold() in want]
 
 
+def _cost_sum(rows) -> float:
+    return sum(r.get("cost") or 0 for r in rows)
+
+
 def summarize(rows):
-    """Per merged user: (name, account IDs, sessions, kWh), biggest first."""
+    """Per merged user: (name, account IDs, sessions, kWh, cost), biggest first."""
     agg = {}
     for r in rows:
-        a = agg.setdefault(r["name"], [set(), 0, 0.0])
+        a = agg.setdefault(r["name"], [set(), 0, 0.0, 0.0])
         a[0].add(r["user"])
         a[1] += 1
         a[2] += r["kwh"]
-    return sorted(((n, ", ".join(sorted(a[0])), a[1], a[2])
+        a[3] += r.get("cost") or 0
+    return sorted(((n, ", ".join(sorted(a[0])), a[1], a[2], a[3])
                    for n, a in agg.items()), key=lambda x: -x[3])
 
 
-def _n(x):
-    return f"{x:.3f}".replace(".", ",")  # decimal comma for Belgian Excel
+def _n(x, d=None):
+    """Exact value with decimal comma (Belgian Excel); no rounding to d digits.
+
+    Only float noise beyond 10 decimals is trimmed (0.1+0.2 -> 0,3)."""
+    if x is None:
+        return ""
+    s = f"{float(x):.10f}".rstrip("0").rstrip(".")
+    return (s or "0").replace(".", ",")
+
+
+HEAD = ["Date", "Start", "End", "End date", "User", "Account ID",
+        "Duration (min)", "kWh", "Rate (EUR/kWh)", "Cost (EUR)", "Session ID"]
 
 
 def make_csv(rows) -> bytes:
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
-    w.writerow(["Date", "Start", "End", "End date", "User", "Account ID",
-                "Duration (min)", "kWh", "Session ID"])
+    w.writerow(HEAD)
     for r in rows:
         w.writerow([r["day"], r["start"], r["end"], r["endDay"], r["name"],
-                    r["user"], r["minutes"], _n(r["kwh"]), r["id"]])
+                    r["user"], r["minutes"], _n(r["kwh"]),
+                    _n(r.get("rate")), _n(r.get("cost")), r["id"]])
     w.writerow(["TOTAL", "", "", "", "", "", "",
-                _n(sum(r["kwh"] for r in rows)), f"{len(rows)} sessions"])
+                _n(sum(r["kwh"] for r in rows)), "",
+                _n(_cost_sum(rows)), f"{len(rows)} sessions"])
     w.writerow([])
     w.writerow(["Totals per user"])
-    w.writerow(["User", "Account ID(s)", "Sessions", "kWh"])
-    for n, u, c, k in summarize(rows):
-        w.writerow([n, u, c, _n(k)])
+    w.writerow(["User", "Account ID(s)", "Sessions", "kWh", "Cost (EUR)"])
+    for n, u, c, k, p in summarize(rows):
+        w.writerow([n, u, c, _n(k), _n(p)])
     return ("﻿" + buf.getvalue()).encode("utf-8")
 
 
@@ -297,40 +406,46 @@ def make_xlsx(rows, period: str) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Sessions"
-    ws.append(["Date", "Start", "End", "End date", "User", "Account ID",
-               "Duration (min)", "kWh", "Session ID"])
+    ws.append(HEAD)
     for r in rows:
         ws.append([date.fromisoformat(r["day"]), r["start"], r["end"],
                    date.fromisoformat(r["endDay"]), r["name"], r["user"],
-                   r["minutes"], r["kwh"], r["id"]])
+                   r["minutes"], r["kwh"], r.get("rate"), r.get("cost"),
+                   r["id"]])
     n = len(rows) + 1
-    ws.append(["TOTAL", "", "", "", "", "", "", f"=SUM(H2:H{n})" if rows else 0,
-               f"{len(rows)} sessions"])
+    ws.append(["TOTAL", "", "", "", "", "", "",
+               f"=SUM(H2:H{n})" if rows else 0, "",
+               f"=SUM(J2:J{n})" if rows else 0, f"{len(rows)} sessions"])
     for row in ws.iter_rows(min_row=2, max_row=n):
         row[0].number_format = row[3].number_format = "yyyy-mm-dd"
-        row[7].number_format = "0.000"
-    ws.cell(n + 1, 8).number_format = "0.000"
+        row[7].number_format = "0.000#######"
+        row[8].number_format = "0.0000######"
+        row[9].number_format = "0.00######"
+    ws.cell(n + 1, 8).number_format = "0.000#######"
+    ws.cell(n + 1, 10).number_format = "0.00######"
     for c in ws[1] + ws[n + 1]:
         c.font = Font(bold=True)
     ws.freeze_panes = "A2"
-    for col, wd in zip("ABCDEFGHI", (12, 8, 8, 12, 22, 16, 15, 10, 34)):
+    for col, wd in zip("ABCDEFGHIJK", (12, 8, 8, 12, 22, 16, 15, 10, 14, 11, 34)):
         ws.column_dimensions[col].width = wd
 
     s2 = wb.create_sheet("Per user")
     s2.append([f"Period {period}"])
-    s2.append(["User", "Account ID(s)", "Sessions", "kWh"])
+    s2.append(["User", "Account ID(s)", "Sessions", "kWh", "Cost (EUR)"])
     summ = summarize(rows)
     for item in summ:
         s2.append(list(item))
     last = len(summ) + 2
     s2.append(["TOTAL", "", f"=SUM(C3:C{last})" if summ else 0,
-               f"=SUM(D3:D{last})" if summ else 0])
-    for row in s2.iter_rows(min_row=3, max_row=last + 1, min_col=4, max_col=4):
-        row[0].number_format = "0.000"
+               f"=SUM(D3:D{last})" if summ else 0,
+               f"=SUM(E3:E{last})" if summ else 0])
+    for row in s2.iter_rows(min_row=3, max_row=last + 1, min_col=4, max_col=5):
+        row[0].number_format = "0.000#######"
+        row[1].number_format = "0.00######"
     for c in s2[2] + s2[last + 1]:
         c.font = Font(bold=True)
     s2["A1"].font = Font(bold=True)
-    for col, wd in zip("ABCD", (24, 22, 10, 10)):
+    for col, wd in zip("ABCDE", (24, 22, 10, 10, 12)):
         s2.column_dimensions[col].width = wd
     buf = io.BytesIO()
     wb.save(buf)

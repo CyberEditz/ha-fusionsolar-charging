@@ -2,6 +2,7 @@ const COL = ["#1f7a5a", "#d98324", "#3b6fb6", "#b5446e", "#7a5cc4", "#2a9d8f", "
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const iso = d => d.toLocaleDateString("sv-SE");
 const f1 = x => x.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const eur = x => "€ " + x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 const T = `<style>
 :host{display:block;background:var(--primary-background-color);color:var(--primary-text-color);min-height:100vh}
@@ -45,12 +46,13 @@ svg{width:100%;height:auto}svg text{fill:var(--secondary-text-color);font-size:1
 </section>
 <div id="dash">
   <div class="row sb" style="margin-bottom:12px"><span class="mut"><span id="per"></span> · <span id="upd"></span> <span class="chip" id="src"></span></span>
-    <div class="row"><button id="refresh" title="Fetch new data from FusionSolar now">Force refresh</button><button id="change">Change period</button></div></div>
+    <div class="row"><button id="refresh" title="Fetch new data from FusionSolar now. Saved sessions are kept.">Force refresh</button><button id="change">Change period</button></div></div>
   <div class="warn" id="warn" role="alert"></div>
   <section class="card"><h2>Usage per user</h2>
     <div class="tot"><div><div class="big" id="tkwh"></div><span class="mut">kWh charged</span></div>
-    <div><div class="big" id="tses"></div><span class="mut">sessions</span></div></div>
-    <table><thead><tr><th>User</th><th class="n">Sessions</th><th class="n">kWh</th><th style="width:30%">Share</th></tr></thead><tbody id="users"></tbody></table>
+    <div><div class="big" id="tses"></div><span class="mut">sessions</span></div>
+    <div id="tcw"><div class="big" id="tcost"></div><span class="mut">cost (CREG tariff)</span></div></div>
+    <table><thead><tr><th>User</th><th class="n">Sessions</th><th class="n">kWh</th><th class="n">Cost</th><th style="width:25%">Share</th></tr></thead><tbody id="users"></tbody></table>
   </section>
   <section class="card">
     <div class="row sb" style="margin-bottom:8px"><h2 style="margin:0">kWh per day</h2><label>User<select id="usel"></select></label></div>
@@ -62,7 +64,7 @@ svg{width:100%;height:auto}svg text{fill:var(--secondary-text-color);font-size:1
     <div class="pick" id="expick" role="group" aria-label="Users to include in the export"></div>
     <p class="mut" style="margin:0 0 8px" id="exinfo"></p>
     <div class="scroll"><table><thead id="rhead"></thead><tbody id="rows"></tbody></table></div>
-    <p class="mut" id="hwnote" style="margin:8px 0 0;font-size:13px"></p>
+    <p class="mut" id="tnote" style="margin:8px 0 0;font-size:13px"></p>
   </section>
   <section class="card"><h2>Names</h2>
     <p class="mut" style="margin-top:0">Give an account ID a nickname. Accounts with the same nickname are combined into one user, on this page and in exports. To rename a single session, use ✎ in the sessions table.</p>
@@ -92,7 +94,7 @@ class FusionSolarChargingPanel extends HTMLElement {
     $("#xlsx").onclick = () => this.exportFile("xlsx");
     $("#refresh").onclick = () => this.load(true);
     $("#savenames").onclick = () => this.saveNames();
-    this.names = {}; this.exOff = new Set(); this.deltas = {}; this.hw = null; this.accounts = [];
+    this.names = {}; this.exOff = new Set(); this.tariffs = {}; this.tentity = null; this.accounts = [];
     $("#expick").onchange = e => { const i = e.target; if (i.checked) this.exOff.delete(i.value); else this.exOff.add(i.value); this.exinfo(); };
     $("#rows").onclick = e => this.rowClick(e);
   }
@@ -113,12 +115,14 @@ class FusionSolarChargingPanel extends HTMLElement {
     $("#load").disabled = true; $("#refresh").disabled = true; $("#load").textContent = "Loading…";
     try {
       const d = await this._h.callApi("GET", `fusionsolar_charging/sessions?start=${this.range.start}&end=${this.range.end}${refresh ? "&refresh=1" : ""}`);
-      this.rows = d.sessions; this.names = d.names || {}; this.deltas = d.deltas || {}; this.hw = d.homewizard || null;
+      this.rows = d.sessions; this.names = d.names || {}; this.tariffs = d.tariffs || {}; this.tentity = d.tariff_entity || null;
       const src = $("#src"), live = d.source === "live";
+      const auto = { hourly: "every hour", daily: "every day" }[d.auto];
+      const last = d.last_auto ? ` Last automatic refresh: ${new Date(d.last_auto).toLocaleString()}.` : "";
       src.className = "chip" + (live ? " live" : "");
-      src.textContent = live ? "● Live from FusionSolar" : "● From cache";
-      src.title = live ? "Fetched from FusionSolar just now"
-        : `Served from saved data. The running month refreshes automatically after ${Math.round((d.ttl || 300) / 60)} min; closed months are kept permanently. Use Force refresh to fetch now.`;
+      src.textContent = live ? "● Live from FusionSolar" : "● Saved data";
+      src.title = live ? "Fetched from FusionSolar just now and merged into the saved sessions."
+        : `Served from permanently saved data. ${auto ? "Refreshed automatically " + auto + "." : "Automatic refresh is off."}${last} Use Force refresh to fetch now. Saved sessions are never removed.`;
       $("#upd").textContent = d.updated ? "Updated " + new Date(d.updated).toLocaleString() : "";
       this.show();
       $("#warn").textContent = d.warning ? "Showing saved data. " + d.warning : "";
@@ -133,13 +137,15 @@ class FusionSolarChargingPanel extends HTMLElement {
     const $ = this.$, rows = this.rows, prev = $("#usel").value;
     $("#pick").style.display = "none"; $("#dash").style.display = "block";
     $("#per").textContent = `${this.range.start} to ${this.range.end}`;
-    const agg = {}; rows.forEach(r => { const a = agg[r.name] ||= { n: 0, k: 0, acc: new Set() }; a.n++; a.k += r.kwh; a.acc.add(r.user); });
+    const agg = {}; rows.forEach(r => { const a = agg[r.name] ||= { n: 0, k: 0, c: 0, acc: new Set() }; a.n++; a.k += r.kwh; a.c += r.cost || 0; a.acc.add(r.user); });
     this.users = Object.keys(agg).sort((a, b) => agg[b].k - agg[a].k);
-    const tk = rows.reduce((s, r) => s + r.kwh, 0);
+    const tk = rows.reduce((s, r) => s + r.kwh, 0), tc = rows.reduce((s, r) => s + (r.cost || 0), 0);
+    const hasCost = rows.some(r => r.cost != null);
     $("#tkwh").textContent = f1(tk); $("#tses").textContent = rows.length;
+    $("#tcw").style.display = hasCost ? "" : "none"; $("#tcost").textContent = eur(tc);
     $("#users").innerHTML = this.users.length ? this.users.map(u =>
-      `<tr class="u" data-u="${esc(u)}"><td>${esc(u)}${[...agg[u].acc].some(a => a !== u) ? `<div class="mut" style="font-size:12px">${esc([...agg[u].acc].join(", "))}</div>` : ""}</td><td class="n">${agg[u].n}</td><td class="n">${f1(agg[u].k)}</td><td><div class="bar" style="width:${tk ? agg[u].k / tk * 100 : 0}%"></div></td></tr>`).join("")
-      : '<tr><td colspan="4" class="mut">No sessions in this period.</td></tr>';
+      `<tr class="u" data-u="${esc(u)}"><td>${esc(u)}${[...agg[u].acc].some(a => a !== u) ? `<div class="mut" style="font-size:12px">${esc([...agg[u].acc].join(", "))}</div>` : ""}</td><td class="n">${agg[u].n}</td><td class="n">${f1(agg[u].k)}</td><td class="n">${hasCost ? eur(agg[u].c) : ""}</td><td><div class="bar" style="width:${tk ? agg[u].k / tk * 100 : 0}%"></div></td></tr>`).join("")
+      : '<tr><td colspan="5" class="mut">No sessions in this period.</td></tr>';
     this.shadowRoot.querySelectorAll("tr.u").forEach(t => t.onclick = () => { $("#usel").value = t.dataset.u; $("#usel").onchange(); });
     $("#usel").innerHTML = '<option value="">All users</option>' + this.users.map(u => `<option value="${esc(u)}">${esc(this.nm(u))}</option>`).join("");
     if (this.users.includes(prev)) $("#usel").value = prev;
@@ -183,20 +189,20 @@ class FusionSolarChargingPanel extends HTMLElement {
 
   list() {
     const $ = this.$, sel = $("#usel").value, v = this.rows.filter(r => !sel || r.name === sel);
-    const hw = !!this.hw, ed = this.canEdit(), seen = new Set();
-    $("#rhead").innerHTML = `<tr><th>Day</th><th>Start</th><th>End</th><th>User</th><th class="n">kWh</th>${hw ? '<th class="n" title="Charger kWh that day (all users) minus net grid usage (import − export) from HomeWizard. Positive: the charger used more than the house drew from the grid, so solar or battery covered the difference.">Δ grid (day)</th>' : ""}<th>Source</th></tr>`;
+    const ed = this.canEdit();
+    $("#rhead").innerHTML = `<tr><th>Day</th><th>Start</th><th>End</th><th>User</th><th class="n">kWh</th><th class="n" title="CREG price per kWh of the month of the session">Rate</th><th class="n">Cost</th><th>Source</th></tr>`;
     $("#rows").innerHTML = v.map(r => {
-      let dc = "";
-      if (hw) {
-        const d = !seen.has(r.day) ? this.deltas[r.day] : undefined; seen.add(r.day);
-        dc = `<td class="n">${d === undefined ? "" : (d > 0 ? "+" : "") + d.toFixed(2)}</td>`;
-      }
-      const tip = `Fetched ${r.fetched ? new Date(r.fetched).toLocaleString() : "?"}${r.final ? " · month closed, kept permanently" : " · running month, refreshes after 5 min"}`;
+      const tip = `Fetched ${r.fetched ? new Date(r.fetched).toLocaleString() : "?"} · saved permanently`;
       const ren = r.renamed ? ` <span title="Renamed for this session only (account ${esc(r.user)})">✎</span>` : "";
       const btn = ed ? `<button class="ic" data-id="${esc(r.id)}" title="Rename the user of this session" aria-label="Rename user of this session">✎</button>` : "";
-      return `<tr><td>${r.day}</td><td>${r.start}</td><td>${r.end}</td><td class="${r.renamed ? "ren" : ""}">${esc(r.name)}${ed ? "" : ren}${btn}</td><td class="n">${r.kwh.toFixed(2)}</td>${dc}<td><span class="chip${r.source === "live" ? " live" : ""}" title="${esc(tip)}">${r.source === "live" ? "live" : "cached"}</span></td></tr>`;
+      return `<tr><td>${r.day}</td><td>${r.start}</td><td>${r.end}</td><td class="${r.renamed ? "ren" : ""}">${esc(r.name)}${ed ? "" : ren}${btn}</td><td class="n">${r.kwh.toFixed(2)}</td><td class="n">${r.rate == null ? "" : r.rate.toFixed(4)}</td><td class="n">${r.cost == null ? "" : eur(r.cost)}</td><td><span class="chip${r.source === "live" ? " live" : ""}" title="${esc(tip)}">${r.source === "live" ? "live" : "saved"}</span></td></tr>`;
     }).join("");
-    $("#hwnote").textContent = hw ? `HomeWizard (${this.hw.join(", ")}): Δ grid = all charger sessions of that day − net grid usage (import − export). Shown on the first row of each day.` : "";
+    const ms = Object.keys(this.tariffs).sort();
+    if (!this.tentity) $("#tnote").textContent = "No tariff entity set. Add one under Settings > Devices & services > FusionSolar Charging Sessions > Configure to see costs.";
+    else {
+      const parts = ms.map(m => `${m}: ${this.tariffs[m] == null ? "no rate" : "€ " + this.tariffs[m].toFixed(4) + "/kWh"}`);
+      $("#tnote").textContent = `CREG tariff from ${this.tentity} · ${parts.join(" · ")}`;
+    }
     this.exinfo();
   }
 

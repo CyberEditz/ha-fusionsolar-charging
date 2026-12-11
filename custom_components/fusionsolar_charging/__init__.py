@@ -1,4 +1,4 @@
-"""FusionSolar charging sessions: sidebar dashboard, cache and exports."""
+"""FusionSolar charging sessions: sidebar dashboard, permanent store, costs and exports."""
 from __future__ import annotations
 
 import logging
@@ -10,23 +10,24 @@ from homeassistant.components import frontend, panel_custom
 from homeassistant.components.http import HomeAssistantView, StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .api import (
     DOMAIN,
+    INTERVALS,
+    Api,
     LoginError,
     explain,
     filter_rows,
     make_csv,
     make_xlsx,
 )
-from .api import Api
-from .homewizard import async_day_net
 
 _LOGGER = logging.getLogger(__name__)
 URL_BASE = "/fusionsolar_charging_static"
 PANEL = "fusionsolar-charging"
-VERSION = "0.3.0"
+VERSION = "0.4.1"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
@@ -54,28 +55,13 @@ class SessionsView(Base):
     name = f"api:{DOMAIN}:sessions"
 
     async def get(self, request):
-        hass = request.app["hass"]
-        api = hass.data[DOMAIN]
+        api = request.app["hass"].data[DOMAIN]
         try:
             start, end = _range(request)
             data = await api.async_sessions(
                 start, end, request.query.get("refresh") == "1")
         except Exception as err:  # noqa: BLE001
             return self.fail(err)
-        data["homewizard"], data["deltas"] = None, {}
-        try:
-            hw = await async_day_net(
-                hass, date.fromisoformat(start), date.fromisoformat(end))
-        except Exception:  # noqa: BLE001  (optional feature, never break the page)
-            _LOGGER.warning("HomeWizard statistics unavailable", exc_info=True)
-            hw = None
-        if hw:
-            charged: dict[str, float] = {}
-            for s in data["sessions"]:
-                charged[s["day"]] = charged.get(s["day"], 0.0) + s["kwh"]
-            data["homewizard"] = hw["entities"]
-            data["deltas"] = {d: round(k - hw["days"][d], 3)
-                              for d, k in charged.items() if d in hw["days"]}
         return self.json(data)
 
 
@@ -128,6 +114,10 @@ class OverrideView(Base):
         return self.json({"name": name})
 
 
+async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     api = Api(hass, entry, Store(hass, 1, f"{DOMAIN}.cache"))
     await api.async_load()
@@ -143,6 +133,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         frontend_url_path=PANEL, module_url=f"{URL_BASE}/panel.js?v={VERSION}",
         sidebar_title="EV charging", sidebar_icon="mdi:ev-station",
         require_admin=False)
+
+    # Automatic refresh (previous + running month); stored sessions are only
+    # ever added to or updated, never removed.
+    every = INTERVALS.get(api.auto)
+    if every:
+        async def _tick(_now=None):
+            await api.async_auto_refresh()
+
+        entry.async_on_unload(async_track_time_interval(hass, _tick, every))
+        if api.auto_due(every):  # e.g. after a restart: catch up shortly
+            entry.async_on_unload(async_call_later(hass, 30, _tick))
+    entry.async_on_unload(entry.add_update_listener(_reload))
     return True
 
 
