@@ -27,7 +27,7 @@ from .api import (
 _LOGGER = logging.getLogger(__name__)
 URL_BASE = "/fusionsolar_charging_static"
 PANEL = "fusionsolar-charging"
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 

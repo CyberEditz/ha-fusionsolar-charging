@@ -17,7 +17,7 @@
     "openpyxl==3.1.5"
   ],
   "single_config_entry": true,
-  "version": "0.4.1",
+  "version": "0.4.2",
   "after_dependencies": [
     "recorder"
   ]

@@ -349,35 +349,29 @@ def filter_rows(rows, users):
     return [r for r in rows if r["name"].casefold() in want]
 
 
-def _cost_sum(rows) -> float:
-    return sum(r.get("cost") or 0 for r in rows)
-
 
 def summarize(rows):
-    """Per merged user: (name, account IDs, sessions, kWh, cost), biggest first."""
+    """Per merged user: (name, account IDs, sessions, kWh), biggest first."""
     agg = {}
     for r in rows:
-        a = agg.setdefault(r["name"], [set(), 0, 0.0, 0.0])
+        a = agg.setdefault(r["name"], [set(), 0, 0.0])
         a[0].add(r["user"])
         a[1] += 1
         a[2] += r["kwh"]
-        a[3] += r.get("cost") or 0
-    return sorted(((n, ", ".join(sorted(a[0])), a[1], a[2], a[3])
+    return sorted(((n, ", ".join(sorted(a[0])), a[1], a[2])
                    for n, a in agg.items()), key=lambda x: -x[3])
 
 
-def _n(x, d=None):
-    """Exact value with decimal comma (Belgian Excel); no rounding to d digits.
+def _n(x):
+    """Exact value with decimal comma (Belgian Excel); no rounding.
 
     Only float noise beyond 10 decimals is trimmed (0.1+0.2 -> 0,3)."""
-    if x is None:
-        return ""
     s = f"{float(x):.10f}".rstrip("0").rstrip(".")
     return (s or "0").replace(".", ",")
 
 
 HEAD = ["Date", "Start", "End", "End date", "User", "Account ID",
-        "Duration (min)", "kWh", "Rate (EUR/kWh)", "Cost (EUR)", "Session ID"]
+        "Duration (min)", "kWh", "Session ID"]
 
 
 def make_csv(rows) -> bytes:
@@ -386,16 +380,14 @@ def make_csv(rows) -> bytes:
     w.writerow(HEAD)
     for r in rows:
         w.writerow([r["day"], r["start"], r["end"], r["endDay"], r["name"],
-                    r["user"], r["minutes"], _n(r["kwh"]),
-                    _n(r.get("rate")), _n(r.get("cost")), r["id"]])
+                    r["user"], r["minutes"], _n(r["kwh"]), r["id"]])
     w.writerow(["TOTAL", "", "", "", "", "", "",
-                _n(sum(r["kwh"] for r in rows)), "",
-                _n(_cost_sum(rows)), f"{len(rows)} sessions"])
+                _n(sum(r["kwh"] for r in rows)), f"{len(rows)} sessions"])
     w.writerow([])
     w.writerow(["Totals per user"])
-    w.writerow(["User", "Account ID(s)", "Sessions", "kWh", "Cost (EUR)"])
-    for n, u, c, k, p in summarize(rows):
-        w.writerow([n, u, c, _n(k), _n(p)])
+    w.writerow(["User", "Account ID(s)", "Sessions", "kWh"])
+    for n, u, c, k in summarize(rows):
+        w.writerow([n, u, c, _n(k)])
     return ("﻿" + buf.getvalue()).encode("utf-8")
 
 
@@ -410,42 +402,35 @@ def make_xlsx(rows, period: str) -> bytes:
     for r in rows:
         ws.append([date.fromisoformat(r["day"]), r["start"], r["end"],
                    date.fromisoformat(r["endDay"]), r["name"], r["user"],
-                   r["minutes"], r["kwh"], r.get("rate"), r.get("cost"),
-                   r["id"]])
+                   r["minutes"], r["kwh"], r["id"]])
     n = len(rows) + 1
-    ws.append(["TOTAL", "", "", "", "", "", "",
-               f"=SUM(H2:H{n})" if rows else 0, "",
-               f"=SUM(J2:J{n})" if rows else 0, f"{len(rows)} sessions"])
+    ws.append(["TOTAL", "", "", "", "", "", "", f"=SUM(H2:H{n})" if rows else 0,
+               f"{len(rows)} sessions"])
     for row in ws.iter_rows(min_row=2, max_row=n):
         row[0].number_format = row[3].number_format = "yyyy-mm-dd"
         row[7].number_format = "0.000#######"
-        row[8].number_format = "0.0000######"
-        row[9].number_format = "0.00######"
     ws.cell(n + 1, 8).number_format = "0.000#######"
-    ws.cell(n + 1, 10).number_format = "0.00######"
     for c in ws[1] + ws[n + 1]:
         c.font = Font(bold=True)
     ws.freeze_panes = "A2"
-    for col, wd in zip("ABCDEFGHIJK", (12, 8, 8, 12, 22, 16, 15, 10, 14, 11, 34)):
+    for col, wd in zip("ABCDEFGHI", (12, 8, 8, 12, 22, 16, 15, 10, 34)):
         ws.column_dimensions[col].width = wd
 
     s2 = wb.create_sheet("Per user")
     s2.append([f"Period {period}"])
-    s2.append(["User", "Account ID(s)", "Sessions", "kWh", "Cost (EUR)"])
+    s2.append(["User", "Account ID(s)", "Sessions", "kWh"])
     summ = summarize(rows)
     for item in summ:
         s2.append(list(item))
     last = len(summ) + 2
     s2.append(["TOTAL", "", f"=SUM(C3:C{last})" if summ else 0,
-               f"=SUM(D3:D{last})" if summ else 0,
-               f"=SUM(E3:E{last})" if summ else 0])
-    for row in s2.iter_rows(min_row=3, max_row=last + 1, min_col=4, max_col=5):
+               f"=SUM(D3:D{last})" if summ else 0])
+    for row in s2.iter_rows(min_row=3, max_row=last + 1, min_col=4, max_col=4):
         row[0].number_format = "0.000#######"
-        row[1].number_format = "0.00######"
     for c in s2[2] + s2[last + 1]:
         c.font = Font(bold=True)
     s2["A1"].font = Font(bold=True)
-    for col, wd in zip("ABCDE", (24, 22, 10, 10, 12)):
+    for col, wd in zip("ABCD", (24, 22, 10, 10)):
         s2.column_dimensions[col].width = wd
     buf = io.BytesIO()
     wb.save(buf)

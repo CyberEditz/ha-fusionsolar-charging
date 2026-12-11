@@ -20,8 +20,8 @@ Sidebar dashboard for your Huawei FusionSolar EV charger, with the cost per sess
   session with ✎ in the table (clear the field to undo). Everything with the same nickname
   (case-insensitive) is combined into one user in the tiles, chart, table and exports.
   Administrators only.
-- **Filtered exports**: tick the users to include, then export CSV or Excel (sessions with rate,
-  cost and totals; per-user totals incl. cost). Account IDs stay in their own column.
+- **Filtered exports**: tick the users to include, then export CSV or Excel (sessions with kWh and totals;
+  per-user totals). Exports contain no prices. Account IDs stay in their own column.
 - **Login problems**: clear messages (wrong password, captcha, network). A wrong password
   starts Home Assistant's re-authentication prompt and stops further login attempts
   until you enter the new password, so the account isn't locked.
